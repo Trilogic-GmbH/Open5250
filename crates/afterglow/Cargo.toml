@@ -1,0 +1,19 @@
+[package]
+name = "afterglow"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Afterglow protocol: documents and panel for TN5250 (spec 0.2)"
+readme = "README.md"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+ciborium = "0.2"
+sha2 = "0.10"
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+hex = "0.4"

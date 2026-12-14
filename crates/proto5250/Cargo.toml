@@ -1,0 +1,15 @@
+[package]
+name = "proto5250"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish = false
+license.workspace = true
+description = "TN5250 telnet negotiation, record framing, EBCDIC, and 5250 data stream helpers"
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

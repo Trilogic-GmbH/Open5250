@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/client", "crates/proto5250", "crates/afterglow"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Trilogic-GmbH/Open5250"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+proptest = "1"
+proto5250 = { path = "crates/proto5250" }
+afterglow = { path = "crates/afterglow" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
