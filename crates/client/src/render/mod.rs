@@ -825,8 +825,9 @@ impl Renderer {
         content_y: u32,
         scale: f64,
         form: &crate::connect_ui::ConnectForm,
-    ) {
-        use crate::connect_ui::{ConnectField, DialogRow};
+        conn_status: &str,
+    ) -> Vec<crate::connect_ui::ConnectHit> {
+        use crate::connect_ui::{ConnectField, ConnectHit, DialogRow};
 
         let bg = self.colors.background;
         // Only clear content area; menu is drawn separately.
@@ -842,20 +843,27 @@ impl Renderer {
             bg,
         );
 
-        // Fixed readable size in physical pixels, independent of 5250 layout.
-        let font_size = ((16.0 * scale).round() as u32).clamp(14, 28);
+        let content_h_px = win_h.saturating_sub(content_y) as i32;
+        let rows = form.rows();
+        let label_w = 12;
+        let field_w = 36;
+        let margin = ((24.0 * scale).round() as i32).max(12);
+        // Keep all controls and the validation/confirmation message in the viewport.
+        let preferred = ((16.0 * scale).round() as u32).clamp(14, 28);
+        let font_size = (8..=preferred)
+            .rev()
+            .find(|&size| {
+                let (w, h) = self.cell_metrics(size);
+                margin + (label_w + field_w) as i32 * w as i32 + 2 <= win_w as i32
+                    && h as i32 * (rows.len() as i32 + 4) <= content_h_px
+            })
+            .unwrap_or(8);
         let (cell_w, cell_h) = self.cell_metrics(font_size);
         let cell_w = cell_w as i32;
         let cell_h = cell_h as i32;
         let ascent = self.ascent(font_size);
-        let margin = ((24.0 * scale).round() as i32).max(12);
-        let label_w = 12; // character columns for labels
-        let field_w = 36;
-        let content_h_px = win_h.saturating_sub(content_y) as i32;
-
-        let rows = form.rows();
         let form_h = rows.len() as i32 * cell_h + 2 * cell_h;
-        let mut y = content_y as i32 + ((content_h_px - form_h) / 2).max(margin);
+        let mut y = content_y as i32 + ((content_h_px - form_h) / 2).max(cell_h);
 
         let dummy_layout = Layout {
             window_w: win_w,
@@ -883,6 +891,23 @@ impl Renderer {
             rows: 25,
         };
 
+        self.draw_text_line(
+            buf,
+            stride,
+            &dummy_layout,
+            margin,
+            content_y as i32,
+            conn_status,
+            if conn_status == "VERBINDUNGSFEHLER" {
+                self.colors.red
+            } else {
+                self.colors.white
+            },
+            bg,
+            ascent,
+        );
+        y = y.max(content_y as i32 + cell_h);
+        let mut hits = Vec::new();
         for row in rows {
             let x0 = margin;
             match row {
@@ -944,6 +969,21 @@ impl Renderer {
                         ascent,
                     );
                     let field_x = x0 + label_w as i32 * cell_w;
+                    hits.push(ConnectHit {
+                        field: id,
+                        x: x0,
+                        y,
+                        width: (label_w + field_w) as i32 * cell_w + 2,
+                        height: cell_h,
+                        text_origin: matches!(
+                            id,
+                            ConnectField::ProfileName
+                                | ConnectField::Host
+                                | ConnectField::Port
+                                | ConnectField::Device
+                        )
+                        .then_some((field_x, cell_w)),
+                    });
                     let field_bg = if active {
                         self.colors.active_field_bg
                     } else {
@@ -964,7 +1004,10 @@ impl Renderer {
                     if active
                         && matches!(
                             id,
-                            ConnectField::Host | ConnectField::Port | ConnectField::Device
+                            ConnectField::ProfileName
+                                | ConnectField::Host
+                                | ConnectField::Port
+                                | ConnectField::Device
                         )
                     {
                         // caret
@@ -1009,11 +1052,16 @@ impl Renderer {
                 }
                 DialogRow::Button { id, label } => {
                     let active = form.focus == id;
-                    let text = if active {
-                        format!("[ {label} ]")
-                    } else {
-                        format!("  {label}  ")
-                    };
+                    let text = format!("[ {label} ]");
+                    let width = text.chars().count() as i32 * cell_w;
+                    hits.push(ConnectHit {
+                        field: id,
+                        x: x0,
+                        y,
+                        width,
+                        height: cell_h,
+                        text_origin: None,
+                    });
                     let fg = if active {
                         self.colors.background
                     } else {
@@ -1021,17 +1069,7 @@ impl Renderer {
                     };
                     let btn_bg = if active { self.colors.green } else { bg };
                     if active {
-                        fill_rect(
-                            buf,
-                            stride,
-                            win_w,
-                            win_h,
-                            x0,
-                            y,
-                            (text.chars().count() as i32) * cell_w,
-                            cell_h,
-                            btn_bg,
-                        );
+                        fill_rect(buf, stride, win_w, win_h, x0, y, width, cell_h, btn_bg);
                     }
                     self.draw_text_line(
                         buf,
@@ -1062,6 +1100,7 @@ impl Renderer {
                 ascent,
             );
         }
+        hits
     }
 }
 
@@ -1133,19 +1172,68 @@ fn build_oia(
     );
 
     let mut line = vec![' '; cols];
-    put_str(&mut line, 0, &left_owned);
-    let mid_s = mid;
-    let mid_start = cols.saturating_sub(mid_s.chars().count()) / 2;
-    put_str(&mut line, mid_start, &mid_s);
     let right_start = cols.saturating_sub(right.chars().count());
-    put_str(&mut line, right_start, &right);
+    // Reserve room for the connection label before the host, warnings, and right-hand fields.
+    let left_capacity = right_start.min((cols / 2).max(32));
+    let critical = left_owned.chars().take(left_capacity).count();
+    let left_end = critical.saturating_add(1).min(right_start);
+    let mid_start = ((cols.saturating_sub(mid.chars().count())) / 2).clamp(left_end, right_start);
+    put_str(&mut line[..left_capacity], &left_owned);
+    put_str(&mut line[mid_start..right_start], &mid);
+    put_str(&mut line[right_start..], &right);
     line.into_iter().collect()
 }
 
-fn put_str(line: &mut [char], start: usize, s: &str) {
-    for (i, ch) in s.chars().enumerate() {
-        if start + i < line.len() {
-            line[start + i] = ch;
+fn put_str(line: &mut [char], s: &str) {
+    for (cell, ch) in line.iter_mut().zip(s.chars()) {
+        *cell = ch;
+    }
+}
+
+#[cfg(test)]
+mod profile_layout_tests {
+    use super::*;
+    use crate::config::{ColorConfig, ConnectionConfig};
+    use crate::connect_ui::{ConnectField, ConnectForm};
+
+    #[test]
+    fn minimum_viewport_keeps_profile_controls_reachable() {
+        let mut renderer = Renderer::new(&ColorConfig::default()).unwrap();
+        let form = ConnectForm::from_config(&ConnectionConfig::default());
+        for (w, h, bar, scale) in [(480, 400, 26, 1.0), (960, 800, 52, 2.0)] {
+            let mut pixels = vec![0; (w * h) as usize];
+            let hits = renderer.render_connect_dialog(
+                &mut pixels,
+                w as usize,
+                w,
+                h,
+                bar,
+                scale,
+                &form,
+                "GETRENNT",
+            );
+            for field in [
+                ConnectField::Profile,
+                ConnectField::SaveProfile,
+                ConnectField::DeleteProfile,
+            ] {
+                let hit = hits.iter().find(|hit| hit.field == field).unwrap();
+                assert!(hit.x >= 0 && hit.y >= bar as i32);
+                assert!(hit.x + hit.width <= w as i32 && hit.y + hit.height <= h as i32);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_host_and_keyboard_error_cannot_cover_transport_label() {
+        let mut screen = Screen::new(80, 24, proto5250::CodePage::Cp273);
+        screen.keyboard = KeyboardState::Error;
+        screen.error_text = "Fehler aus dem Host ".repeat(20);
+        for label in ["VERBUNDEN · TLS VERIFIZIERT", "VERBUNDEN · UNVERSCHLÜSSELT"] {
+            let conn = format!("{label} · {}:992", "some-long-hostname.".repeat(12));
+            let oia = build_oia(&screen, &conn, "IBM-3179-2", 80, false, None);
+            assert!(oia.starts_with(label), "{oia}");
+            assert!(oia.contains("X FEHLER"));
         }
     }
 }

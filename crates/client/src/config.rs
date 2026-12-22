@@ -18,6 +18,10 @@ pub struct Cli {
     #[arg(long)]
     pub port: Option<u16>,
 
+    /// Require TLS before starting TN5250 (IBM i normally uses port 992)
+    #[arg(long)]
+    pub tls: bool,
+
     /// Terminal type (IBM-3179-2 or IBM-3477-FC)
     #[arg(long)]
     pub terminal_type: Option<String>,
@@ -43,6 +47,7 @@ pub struct Cli {
 #[serde(default)]
 pub struct Config {
     pub connection: ConnectionConfig,
+    pub host_profiles: std::collections::BTreeMap<String, ConnectionConfig>,
     pub display: DisplayConfig,
     pub colors: ColorConfig,
     pub window: WindowConfig,
@@ -65,11 +70,12 @@ pub struct DebugConfig {
     pub protocol_trace: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionConfig {
     pub host: String,
     pub port: u16,
+    pub tls: bool,
     pub terminal_type: String,
     pub codepage: u16,
     pub device_name: Option<String>,
@@ -80,6 +86,7 @@ impl Default for ConnectionConfig {
         Self {
             host: "localhost".into(),
             port: 2323,
+            tls: false,
             terminal_type: "IBM-3179-2".into(),
             codepage: 273,
             device_name: None,
@@ -184,6 +191,9 @@ impl Config {
     }
 
     pub fn apply_cli(&mut self, cli: &Cli) {
+        if cli.tls {
+            self.connection.tls = true;
+        }
         if let Some(host) = &cli.host {
             self.connection.host = host.clone();
         }
@@ -279,5 +289,35 @@ mod tests {
     fn parse_colors() {
         assert_eq!(parse_hex_color("#33FF66"), 0x33_FF_66);
         assert_eq!(parse_hex_color("000000"), 0);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_connection_loads_without_named_profiles() {
+        let cfg: Config =
+            toml::from_str("[connection]\nhost = \"ibmi.local\"\nport = 23\n").unwrap();
+        assert_eq!(cfg.connection.host, "ibmi.local");
+        assert!(cfg.host_profiles.is_empty());
+    }
+
+    #[test]
+    fn profiles_round_trip_without_changing_last_endpoint() {
+        let mut cfg = Config::default();
+        let host = ConnectionConfig {
+            host: "ibmi.example".into(),
+            port: 992,
+            tls: true,
+            device_name: Some("TERM01".into()),
+            ..ConnectionConfig::default()
+        };
+        cfg.host_profiles.insert("Testsystem".into(), host.clone());
+        let serialized = toml::to_string(&cfg).unwrap();
+        let loaded: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(loaded.connection, cfg.connection);
+        assert_eq!(loaded.host_profiles["Testsystem"], host);
     }
 }

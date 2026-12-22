@@ -100,6 +100,7 @@ pub fn paste_into_fields(screen: &mut Screen, text: &str) -> PasteReport {
         };
     }
     let mut written = 0usize;
+    let mut field_full = false;
     for ch in text.chars() {
         match ch {
             '\t' | '\n' | '\r' => {
@@ -107,8 +108,17 @@ pub fn paste_into_fields(screen: &mut Screen, text: &str) -> PasteReport {
                     continue;
                 }
                 next_field_for_paste(screen, true);
+                field_full = false;
             }
             c if !c.is_control() => {
+                if field_full {
+                    return PasteReport::Partial {
+                        written,
+                        message: "Eingabefeld voll; Einfügen abgebrochen.".into(),
+                    };
+                }
+                // Typing the last character leaves the cursor on the same cell.
+                let before = (screen.cursor_row, screen.cursor_col);
                 if !type_char_for_paste(screen, c) {
                     return PasteReport::Partial {
                         written,
@@ -116,6 +126,7 @@ pub fn paste_into_fields(screen: &mut Screen, text: &str) -> PasteReport {
                     };
                 }
                 written += 1;
+                field_full = before == (screen.cursor_row, screen.cursor_col);
             }
             _ => {}
         }
@@ -189,6 +200,26 @@ mod tests {
         );
         assert_eq!(s.field_text(0).replace(' ', "").trim(), "4711");
         assert_eq!(s.field_text(1).replace(' ', "").trim(), "5");
+    }
+
+    #[test]
+    fn overlong_paste_preserves_the_last_cell_and_counts_only_written_chars() {
+        let mut s = screen_with_fields();
+        s.cursor_col = 34; // Three cells remain in the first field.
+        let report = paste_into_fields(&mut s, "12345");
+        assert!(matches!(report, PasteReport::Partial { written: 3, .. }));
+        assert_eq!(s.field_text(0), "       123");
+        assert_eq!(s.field_text(1).trim(), "");
+    }
+
+    #[test]
+    fn exact_fit_can_be_followed_by_a_field_separator() {
+        let mut s = screen_with_fields();
+        s.cursor_col = 34;
+        let report = paste_into_fields(&mut s, "123\t45");
+        assert_eq!(report, PasteReport::Ok { written: 5 });
+        assert_eq!(s.field_text(0), "       123");
+        assert_eq!(s.field_text(1).trim(), "45");
     }
 
     #[test]
