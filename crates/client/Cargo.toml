@@ -21,6 +21,7 @@ clap = { version = "4", features = ["derive"] }
 fontdue = "0.9"
 hayro = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+native-tls = "0.2"
 serde = { version = "1", features = ["derive"] }
 softbuffer = "0.4"
 thiserror = { workspace = true }

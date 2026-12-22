@@ -215,6 +215,12 @@ fn type_char(screen: &mut Screen, mut ch: char) -> bool {
         screen.error_text = "Ungültiges Zeichen".into();
         return false;
     }
+    let mut utf8 = [0; 4];
+    if encode_cp(ch.encode_utf8(&mut utf8), screen.codepage).replaced != 0 {
+        screen.keyboard = KeyboardState::Error;
+        screen.error_text = "Zeichen im Zeichensatz nicht verfügbar".into();
+        return false;
+    }
     let Some(off) = field.offset_in_field(screen.cursor_col) else {
         return false;
     };
@@ -483,6 +489,20 @@ mod tests {
         handle_key(&mut s, KeyEvent::Char('x'));
         assert_eq!(s.keyboard, KeyboardState::Error);
         assert_eq!(s.get(3, 27).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn unencodable_character_is_rejected_without_writing() {
+        for codepage in [CodePage::Cp273, CodePage::Cp37] {
+            let mut s = screen_with_field(false);
+            s.codepage = codepage;
+            s.fields[0].ffw = [0; 2]; // unrestricted alphanumeric field
+            handle_key(&mut s, KeyEvent::Char('€'));
+            assert_eq!(s.keyboard, KeyboardState::Error);
+            assert_eq!(s.get(3, 27).unwrap().ch, ' ');
+            assert_eq!(s.cursor_col, 27);
+            assert!(!s.fields[0].mdt);
+        }
     }
 
     #[test]

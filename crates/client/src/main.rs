@@ -34,7 +34,7 @@ use crate::clipboard_ops::{
     PasteReport, Selection,
 };
 use crate::config::{config_dir, load_config, save_config, Cli, Config};
-use crate::connect_ui::{handle_connect_key, ConnectAction, ConnectForm};
+use crate::connect_ui::{handle_connect_key, ConnectAction, ConnectForm, ConnectHit};
 use crate::datastream::apply_record;
 use crate::hotspot::{find_hotspots, hotspot_at};
 use crate::input::{
@@ -73,6 +73,7 @@ fn main() -> Result<()> {
     info!(
         host = %cfg.connection.host,
         port = cfg.connection.port,
+        tls = cfg.connection.tls,
         terminal = %cfg.connection.terminal_type,
         codepage = cfg.connection.codepage,
         afterglow = cfg.afterglow.enabled,
@@ -101,6 +102,7 @@ struct App {
     config_path: Option<std::path::PathBuf>,
     mode: UiMode,
     connect_form: ConnectForm,
+    connect_hits: Vec<ConnectHit>,
     pending_auto_connect: bool,
     window: Option<Arc<Window>>,
     surface: Option<(SoftContext, SoftSurface)>,
@@ -145,7 +147,7 @@ impl App {
         } else {
             UiMode::Connect
         };
-        let connect_form = ConnectForm::from_config(&cfg.connection);
+        let connect_form = ConnectForm::from_last_connection(&cfg);
         let renderer = Renderer::new(&cfg.colors)?;
         let afterglow = cfg.afterglow.enabled;
         Ok(Self {
@@ -159,6 +161,7 @@ impl App {
             config_path,
             mode,
             connect_form,
+            connect_hits: Vec::new(),
             pending_auto_connect: auto_connect && !test_pattern_only,
             window: None,
             surface: None,
@@ -215,7 +218,7 @@ impl App {
 
     fn open_connect_dialog(&mut self) {
         self.reset_session();
-        self.connect_form = ConnectForm::from_config(&self.cfg.connection);
+        self.connect_form = ConnectForm::from_last_connection(&self.cfg);
         self.mode = UiMode::Connect;
         self.conn_status = "GETRENNT".into();
         self.typeahead.clear();
@@ -226,6 +229,115 @@ impl App {
         self.reset_session();
         self.conn_status = "GETRENNT".into();
         self.typeahead.clear();
+        self.dirty = true;
+    }
+
+    fn handle_connect_action(&mut self, action: ConnectAction) {
+        if action != ConnectAction::DeleteProfile && self.connect_form.delete_pending {
+            self.connect_form.delete_pending = false;
+            self.connect_form.error.clear();
+            self.dirty = true;
+        }
+        match action {
+            ConnectAction::None => {}
+            ConnectAction::Redraw => self.dirty = true,
+            ConnectAction::Connect => self.apply_connection_and_connect(),
+            ConnectAction::TestPattern => self.start_test_pattern(),
+            ConnectAction::Dismiss => {
+                self.connect_form = ConnectForm::from_last_connection(&self.cfg);
+                self.menu.set_status("Verbindungseingaben zurückgesetzt");
+                self.dirty = true;
+            }
+            ConnectAction::CycleProfile(forward) => {
+                let names: Vec<_> = self.cfg.host_profiles.keys().cloned().collect();
+                let index = self
+                    .connect_form
+                    .profile
+                    .as_ref()
+                    .and_then(|name| names.iter().position(|n| n == name))
+                    .map_or(0, |i| i + 1);
+                let count = names.len() + 1;
+                let next = if forward {
+                    (index + 1) % count
+                } else {
+                    (index + count - 1) % count
+                };
+                let name = next.checked_sub(1).map(|i| names[i].clone());
+                let config = name
+                    .as_ref()
+                    .and_then(|n| self.cfg.host_profiles.get(n))
+                    .unwrap_or(&self.cfg.connection);
+                self.connect_form = ConnectForm::from_config(config);
+                self.connect_form.focus = crate::connect_ui::ConnectField::Profile;
+                self.connect_form.profile_name = name.clone().unwrap_or_default();
+                self.connect_form.profile = name;
+                self.dirty = true;
+            }
+            ConnectAction::SaveProfile => self.save_host_profile(),
+            ConnectAction::DeleteProfile => self.delete_host_profile(),
+        }
+    }
+
+    fn save_host_profile(&mut self) {
+        let name = self.connect_form.profile_name.trim().to_owned();
+        let result = (|| {
+            if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+                anyhow::bail!("Bitte einen Profilnamen mit 1–64 Zeichen eingeben.");
+            }
+            if self.connect_form.profile.as_ref() != Some(&name)
+                && self.cfg.host_profiles.contains_key(&name)
+            {
+                anyhow::bail!("Der Profilname existiert bereits.");
+            }
+            let conn = self
+                .connect_form
+                .to_connection_config()
+                .map_err(anyhow::Error::msg)?;
+            let mut cfg = self.cfg.clone();
+            if let Some(old) = &self.connect_form.profile {
+                cfg.host_profiles.remove(old);
+            }
+            cfg.host_profiles.insert(name.clone(), conn);
+            save_config(&cfg, self.config_path.as_deref())?;
+            self.cfg = cfg;
+            self.connect_form.profile = Some(name.clone());
+            self.connect_form.profile_name = name.clone();
+            Ok(())
+        })();
+        self.show_profile_result(result, "Profil gespeichert");
+    }
+
+    fn delete_host_profile(&mut self) {
+        if self.connect_form.profile.is_some() && !self.connect_form.delete_pending {
+            self.connect_form.delete_pending = true;
+            self.connect_form.error = "Zum Löschen erneut „Profil löschen“ wählen.".into();
+            self.dirty = true;
+            return;
+        }
+        self.connect_form.delete_pending = false;
+        let result = (|| {
+            let Some(name) = &self.connect_form.profile else {
+                anyhow::bail!("Bitte zuerst ein gespeichertes Profil auswählen.");
+            };
+            let mut cfg = self.cfg.clone();
+            cfg.host_profiles.remove(name);
+            save_config(&cfg, self.config_path.as_deref())?;
+            self.cfg = cfg;
+            self.connect_form.profile = None;
+            self.connect_form.profile_name.clear();
+            Ok(())
+        })();
+        self.show_profile_result(result, "Profil gelöscht");
+    }
+
+    fn show_profile_result(&mut self, result: Result<()>, success: &str) {
+        match result {
+            Ok(()) => {
+                self.connect_form.error.clear();
+                self.menu.set_status(success);
+            }
+            Err(error) => self.connect_form.error = format!("{error}"),
+        }
         self.dirty = true;
     }
 
@@ -271,14 +383,21 @@ impl App {
         }
         self.reset_session();
         self.conn_status = format!(
-            "VERBINDE {}:{}",
-            self.cfg.connection.host, self.cfg.connection.port
+            "VERBINDE {} {}:{}",
+            if self.cfg.connection.tls {
+                "TLS"
+            } else {
+                "TCP"
+            },
+            self.cfg.connection.host,
+            self.cfg.connection.port
         );
         self.dirty = true;
         let handle = NetHandle::spawn(NetConfig {
             afterglow: self.cfg.afterglow.enabled,
             host: self.cfg.connection.host.clone(),
             port: self.cfg.connection.port,
+            tls: self.cfg.connection.tls,
             terminal_type: self.cfg.connection.terminal_type.clone(),
             device_name: self.cfg.connection.device_name.clone(),
         });
@@ -294,6 +413,7 @@ impl App {
     }
 
     fn recompute_layout(&mut self, size: PhysicalSize<u32>, scale: f64) {
+        self.connect_hits.clear();
         // Prefer live screen size (CUA may switch 24×80 ↔ 27×132).
         let cols = self.screen.cols;
         let rows = self.screen.rows;
@@ -410,6 +530,17 @@ impl App {
     }
 
     fn do_copy(&mut self) {
+        if self.mode == UiMode::Connect {
+            if let Some(text) = self.connect_form.focused_text() {
+                if let Err(e) = clipboard_set(text) {
+                    self.connect_form.error = format!("Zwischenablage: {e}");
+                } else {
+                    self.menu.set_status("Feld kopiert");
+                }
+                self.dirty = true;
+            }
+            return;
+        }
         let text = if self.selection.is_active() {
             copy_rect_text(&self.screen, &self.selection)
         } else {
@@ -428,6 +559,20 @@ impl App {
     }
 
     fn do_paste(&mut self) {
+        if self.mode == UiMode::Connect {
+            if self.connect_form.focused_text().is_some() {
+                match clipboard_get() {
+                    Ok(text) => {
+                        if let Err(e) = self.connect_form.paste_text(&text) {
+                            self.connect_form.error = e.into();
+                        }
+                    }
+                    Err(e) => self.connect_form.error = format!("Zwischenablage: {e}"),
+                }
+                self.dirty = true;
+            }
+            return;
+        }
         match clipboard_get() {
             Ok(text) => match paste_into_fields(&mut self.screen, &text) {
                 PasteReport::Ok { written } => {
@@ -458,8 +603,8 @@ impl App {
         if let Some(net) = &self.net {
             net.send_record(&rec);
         }
+        // Later buffered keys belong to the next host-unlock cycle.
         lock_after_send(&mut self.screen);
-        self.typeahead.clear();
         self.dirty = true;
     }
 
@@ -472,15 +617,27 @@ impl App {
             match net.try_recv() {
                 Ok(NetEvent::Connecting) => {
                     self.conn_status = format!(
-                        "VERBINDE {}:{}",
-                        self.cfg.connection.host, self.cfg.connection.port
+                        "VERBINDE {} {}:{}",
+                        if self.cfg.connection.tls {
+                            "TLS"
+                        } else {
+                            "TCP"
+                        },
+                        self.cfg.connection.host,
+                        self.cfg.connection.port
                     );
                     self.dirty = true;
                 }
                 Ok(NetEvent::Connected) => {
                     self.conn_status = format!(
-                        "VERBUNDEN {}:{}",
-                        self.cfg.connection.host, self.cfg.connection.port
+                        "VERBUNDEN · {} · {}:{}",
+                        if self.cfg.connection.tls {
+                            "TLS VERIFIZIERT"
+                        } else {
+                            "UNVERSCHLÜSSELT"
+                        },
+                        self.cfg.connection.host,
+                        self.cfg.connection.port
                     );
                     self.dirty = true;
                 }
@@ -543,14 +700,14 @@ impl App {
                 }
                 Ok(NetEvent::Disconnected(reason)) => {
                     warn!(%reason, "disconnected");
-                    self.conn_status = "GETRENNT".into();
+                    self.conn_status = format!("GETRENNT · {reason}");
                     self.reset_session();
                     self.dirty = true;
                     break;
                 }
                 Ok(NetEvent::Error(e)) => {
                     warn!(%e, "net error");
-                    self.conn_status = "GETRENNT".into();
+                    self.conn_status = "VERBINDUNGSFEHLER".into();
                     self.connect_form.error = format!("Verbindung fehlgeschlagen: {e}");
                     self.mode = UiMode::Connect;
                     self.reset_session();
@@ -628,7 +785,7 @@ impl App {
                 for px in pixels.iter_mut() {
                     *px = self.renderer.colors.background;
                 }
-                self.renderer.render_connect_dialog(
+                self.connect_hits = self.renderer.render_connect_dialog(
                     pixels,
                     stride,
                     size.width,
@@ -636,6 +793,7 @@ impl App {
                     layout.content_y,
                     scale,
                     &self.connect_form,
+                    &self.conn_status,
                 );
             } else {
                 self.renderer.render(
@@ -676,13 +834,8 @@ impl App {
         }
 
         if self.mode == UiMode::Connect {
-            match handle_connect_key(&mut self.connect_form, term_key) {
-                ConnectAction::None => {}
-                ConnectAction::Redraw => self.dirty = true,
-                ConnectAction::Connect => self.apply_connection_and_connect(),
-                ConnectAction::TestPattern => self.start_test_pattern(),
-                ConnectAction::Dismiss => self.dirty = true,
-            }
+            let action = handle_connect_key(&mut self.connect_form, term_key);
+            self.handle_connect_action(action);
             match term_key {
                 TermKey::AltEnter => self.toggle_fullscreen(),
                 TermKey::AltP => self.toggle_panel(),
@@ -761,6 +914,18 @@ impl App {
 
     fn on_key(&mut self, event: KeyEvent, event_loop: &ActiveEventLoop) {
         if event.state != ElementState::Pressed {
+            return;
+        }
+
+        // Holding Enter must not count as a second deletion confirmation.
+        if self.mode == UiMode::Connect
+            && self.connect_form.focus == crate::connect_ui::ConnectField::DeleteProfile
+            && event.repeat
+            && matches!(
+                event.physical_key,
+                PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)
+            )
+        {
             return;
         }
 
@@ -844,6 +1009,15 @@ impl App {
         }
 
         if self.mode == UiMode::Connect {
+            if let Some(hit) = self
+                .connect_hits
+                .iter()
+                .find(|hit| hit.contains(xi, yi))
+                .copied()
+            {
+                let action = self.connect_form.click(hit.field, hit.caret_at(xi));
+                self.handle_connect_action(action);
+            }
             return;
         }
 
@@ -966,6 +1140,7 @@ fn map_key(event: &KeyEvent, mods: ModifiersState) -> Option<TermKey> {
     let alt = mods.alt_key();
     let ctrl = mods.control_key();
     let shift = mods.shift_key();
+    let clipboard_modifier = ctrl || (cfg!(target_os = "macos") && mods.super_key());
 
     match event.physical_key {
         PhysicalKey::Code(KeyCode::AltLeft) | PhysicalKey::Code(KeyCode::AltRight) => None,
@@ -979,8 +1154,8 @@ fn map_key(event: &KeyEvent, mods: ModifiersState) -> Option<TermKey> {
         PhysicalKey::Code(KeyCode::Minus) | PhysicalKey::Code(KeyCode::NumpadSubtract) if alt => {
             Some(TermKey::AltZoomOut)
         }
-        PhysicalKey::Code(KeyCode::KeyC) if ctrl && !alt => Some(TermKey::CtrlC),
-        PhysicalKey::Code(KeyCode::KeyV) if ctrl && !alt => Some(TermKey::CtrlV),
+        PhysicalKey::Code(KeyCode::KeyC) if clipboard_modifier && !alt => Some(TermKey::CtrlC),
+        PhysicalKey::Code(KeyCode::KeyV) if clipboard_modifier && !alt => Some(TermKey::CtrlV),
         PhysicalKey::Code(KeyCode::KeyR) if ctrl && shift => Some(TermKey::CtrlShiftR),
         PhysicalKey::Code(KeyCode::Enter) if !alt => Some(TermKey::Enter),
         PhysicalKey::Code(KeyCode::NumpadEnter) => Some(TermKey::NumpadEnter),
@@ -1056,6 +1231,7 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes()
             .with_title("Open5250")
+            .with_min_inner_size(LogicalSize::new(480, 400))
             .with_inner_size(LogicalSize::new(
                 self.cfg.window.width.max(640),
                 self.cfg.window.height.max(480),
@@ -1136,5 +1312,99 @@ impl ApplicationHandler for App {
                 window.request_redraw();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn named_profiles_create_switch_rename_and_require_confirmed_delete() {
+        let path = std::env::temp_dir().join(format!(
+            "open5250-profile-test-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = Config::default();
+        let original_connection = cfg.connection.clone();
+        let mut app = App::new(cfg, false, false, Some(path.clone())).unwrap();
+
+        app.connect_form.profile_name = "Office".into();
+        app.connect_form.host = "office.example".into();
+        app.connect_form.tls = true;
+        app.handle_connect_action(ConnectAction::SaveProfile);
+        assert!(app.cfg.host_profiles["Office"].tls);
+        app.handle_connect_action(ConnectAction::CycleProfile(true));
+        assert!(app.connect_form.profile.is_none());
+        assert_eq!(app.connect_form.host, original_connection.host);
+
+        app.connect_form.profile_name = "Office".into();
+        app.handle_connect_action(ConnectAction::SaveProfile);
+        assert!(app.connect_form.error.contains("existiert"));
+        app.handle_connect_action(ConnectAction::CycleProfile(true));
+        assert_eq!(app.connect_form.host, "office.example");
+        app.connect_form.profile_name = "Office renamed".into();
+        app.connect_form.port = "992".into();
+        app.handle_connect_action(ConnectAction::SaveProfile);
+        let saved = load_config(Some(&path)).unwrap();
+        assert_eq!(saved.connection, original_connection);
+        assert!(!saved.host_profiles.contains_key("Office"));
+        assert_eq!(saved.host_profiles["Office renamed"].port, 992);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("password"));
+
+        app.handle_connect_action(ConnectAction::DeleteProfile);
+        assert!(load_config(Some(&path))
+            .unwrap()
+            .host_profiles
+            .contains_key("Office renamed"));
+        app.handle_connect_action(ConnectAction::Redraw);
+        app.handle_connect_action(ConnectAction::DeleteProfile);
+        assert!(load_config(Some(&path))
+            .unwrap()
+            .host_profiles
+            .contains_key("Office renamed"));
+        app.handle_connect_action(ConnectAction::DeleteProfile);
+        let saved = load_config(Some(&path)).unwrap();
+        assert_eq!(saved.connection, original_connection);
+        assert!(saved.host_profiles.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn escape_resets_unsaved_connection_form_edits() {
+        let cfg = Config::default();
+        let host = cfg.connection.host.clone();
+        let mut app = App::new(cfg, false, false, None).unwrap();
+        app.connect_form.host = "other.example".into();
+
+        app.dispatch_term_key(TermKey::Escape, None);
+
+        assert_eq!(app.connect_form.host, host);
+        assert!(app.mode == UiMode::Connect);
+    }
+
+    #[test]
+    fn buffered_keys_after_enter_wait_for_the_next_unlock() {
+        let mut app = App::new(Config::default(), false, true, None).unwrap();
+        app.screen.keyboard = KeyboardState::Locked;
+        assert!(app.typeahead.push(TermKey::Enter));
+        assert!(app.typeahead.push(TermKey::Char('b')));
+        app.flush_typeahead();
+        assert_eq!(app.last_aid, None);
+
+        app.screen.keyboard = KeyboardState::Unlocked;
+        app.flush_typeahead();
+
+        assert_eq!(app.last_aid, Some(proto5250::AID_ENTER));
+        assert_eq!(app.screen.keyboard, KeyboardState::Locked);
+        assert!(matches!(
+            app.typeahead.pop_front(),
+            Some(TermKey::Char('b'))
+        ));
+        assert!(app.typeahead.pop_front().is_none());
     }
 }

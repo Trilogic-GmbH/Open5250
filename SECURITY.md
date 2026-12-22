@@ -1,6 +1,6 @@
 # Security
 
-Use Open5250 only with trusted hosts over a protected connection. The client transmits terminal input, including passwords, over plain TCP. It does not check the identity of the host. A tunnel must protect the path to the host.
+Use Open5250 only with trusted hosts over a protected connection. Select TLS (TLS 1.2 or newer) for direct remote use. The client validates the host certificate and hostname with the platform TLS stack and trust store, before starting Telnet. There is no fallback to plain TCP after a TLS failure. In plain TCP mode the client transmits terminal input, including passwords, unencrypted and does not check host identity; use only a trusted local endpoint or a separately secured tunnel.
 
 Afterglow is opt-in. The client processes incoming images and PDFs in the application process. Size checks reduce resource use but do not sandbox the decoders. Leave this feature off for hosts you do not trust. A document request can include the current field value.
 
